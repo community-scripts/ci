@@ -42,12 +42,16 @@ A `/test` comment (write access needed) can be followed by, in any order:
   `/test n8n var_n8n_image_tag=3.3.0 var_force_breaking_update=yes`. They are
   set for the install and for both updates (the engine carries `var_*` into the
   container on Proxmox and Incus). Names are lower case; values use letters,
-  digits and `. _ : / @ + , = -`. What the test decides itself (`var_ctid`,
+  digits and `. _ : / @ + , = -`; one pair of quotes around the value is
+  dropped (`var_ram="2048"` is `var_ram=2048`). What the test decides itself (`var_ctid`,
   `var_hostname`, `var_os`, `var_arm64`, storage, network, ...) is refused.
   `vm/` builds ignore them.
 
 A run on only some platforms or with settings gets its own check name, never
 approves a PR and never lifts an earlier "changes requested".
+
+Each status (refused, building, result) is posted as a new comment; the
+earlier test comments are hidden as outdated, not edited or deleted.
 
 **A change on `main` here goes live in both repositories at once.** Whoever
 can push here can change what runs with their tokens, so this repository

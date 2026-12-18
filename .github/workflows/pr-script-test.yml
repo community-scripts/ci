@@ -1,8 +1,8 @@
 name: PR script test
 
 # Builds the ct/ and vm/ scripts a pull request touches on real Proxmox and Incus hosts and
-# reports the outcome on the PR, as a check run and as one comment kept up to
-# date.
+# reports the outcome on the PR, as a check run and as a comment (each new
+# one hides the earlier ones as outdated).
 #
 # Every push to a non-draft PR is built automatically, forks included: the
 # maintainers decided (2026-11-12) that the lab hosts run contributors' code
@@ -177,12 +177,29 @@ jobs:
             core.setOutput('kind', isIssue ? 'issue' : 'pr');
             core.setOutput('trusted', !isIssue && isTrusted(pr) ? 'true' : 'false');
             const MARK = '<!-- pr-script-test -->';
+            // Every status is a new comment; the ones before it are hidden as
+            // outdated (still there, one click away), never rewritten.
             const sticky = async body => {
-              const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: prNumber });
-              // Only our own comment: anyone can paste the marker into theirs.
-              const mine = comments.find(c => c.body.includes(MARK) && c.user.type === 'Bot');
-              if (mine) await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
-              else await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+              await hideOld(prNumber);
+              await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+            };
+            const hideOld = async issue_number => {
+              const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+              // Only our own comments: anyone can paste the marker into theirs.
+              const ours = comments.filter(c => c.body.includes(MARK) && c.user.type === 'Bot');
+              if (!ours.length) return;
+              try {
+                const { nodes } = await github.graphql(
+                  'query($ids: [ID!]!) { nodes(ids: $ids) { ... on IssueComment { id isMinimized } } }',
+                  { ids: ours.slice(-100).map(c => c.node_id) });
+                for (const n of nodes.filter(n => n && !n.isMinimized)) {
+                  await github.graphql(
+                    'mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }',
+                    { id: n.id });
+                }
+              } catch (e) {
+                core.warning(`Could not hide the earlier test comments: ${e.message}`);
+              }
             };
 
             // Which commit the approval covers. Reading pr.head.sha alone would
@@ -210,7 +227,16 @@ jobs:
             // reach the install and both updates: the engine carries var_* into
             // the container on Proxmox and on Incus. ct/ scripts only.
             const isSetting = t => t.includes('=');
-            const settings = words.filter(isSetting);
+            // `var_ram="2048"` or `var_ram='2048'` (also typographic quotes,
+            // as phones type them) is `var_ram=2048`: one pair of quotes
+            // around the value is dropped. A value with spaces still is not
+            // possible: words are split on whitespace.
+            const unquote = t => {
+              const i = t.indexOf('='), v = t.slice(i + 1);
+              const m = v.match(/^(?:"(.*)"|'(.*)'|\u201c(.*)\u201d|\u2018(.*)\u2019|\u201e(.*)\u201c)$/s);
+              return m ? t.slice(0, i + 1) + m.slice(1).find(x => x !== undefined) : t;
+            };
+            const settings = words.filter(isSetting).map(unquote);
             const tokens = words.filter(t => !platformOf(t) && !isSetting(t));
             const isSha = t => /^[0-9a-f]{7,40}$/.test(t);
             // App names (bark-server) become ct/ paths; such a name without a
@@ -816,9 +842,9 @@ jobs:
             }
 
             // The result pings whoever started the test. A mention added by
-            // editing a comment does not reliably notify, so the old comment
-            // goes and the result is posted as a new one, at the end of the
-            // thread where it is looked for.
+            // editing a comment does not reliably notify, so the result is
+            // posted as a new one, at the end of the thread where it is looked
+            // for, and the earlier ones are hidden as outdated.
             // Whoever started the test and the PR's author, once each; no bots.
             const pr = Number(process.env.PR);
             const isIssue = process.env.KIND === 'issue';
@@ -831,8 +857,20 @@ jobs:
             const MARK = '<!-- pr-script-test -->';
             const body = `${MARK}\n### Proxmox script test\n\n${ping}${summary}`.slice(0, 65000);
             const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pr });
-            for (const c of comments.filter(c => c.body.includes(MARK) && c.user.type === 'Bot')) {
-              await github.rest.issues.deleteComment({ owner, repo, comment_id: c.id });
+            const ours = comments.filter(c => c.body.includes(MARK) && c.user.type === 'Bot');
+            if (ours.length) {
+              try {
+                const { nodes } = await github.graphql(
+                  'query($ids: [ID!]!) { nodes(ids: $ids) { ... on IssueComment { id isMinimized } } }',
+                  { ids: ours.slice(-100).map(c => c.node_id) });
+                for (const n of nodes.filter(n => n && !n.isMinimized)) {
+                  await github.graphql(
+                    'mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }',
+                    { id: n.id });
+                }
+              } catch (e) {
+                core.warning(`Could not hide the earlier test comments: ${e.message}`);
+              }
             }
             const { data: posted } = await github.rest.issues.createComment({ owner, repo, issue_number: pr, body });
             // An issue has nothing to review or approve: the comment is all.
