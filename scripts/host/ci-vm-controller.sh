@@ -43,6 +43,8 @@ GUEST_SSH=${GUEST_SSH:-"ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKe
 POLL=${POLL:-20}
 MAX_BUSY_MIN=${MAX_BUSY_MIN:-180}         # the test job's own limit is 90
 MAX_IDLE_MIN=${MAX_IDLE_MIN:-720}         # recycle an idle host twice a day
+ROLLBACK_TRIES=${ROLLBACK_TRIES:-10}      # per reset; a backup's lock lasts a few minutes
+ROLLBACK_WAIT=${ROLLBACK_WAIT:-30}        # seconds between them
 ONE_CYCLE=${ONE_CYCLE:-}
 
 log() { echo "[$(date -u +%FT%TZ)] vm $VMID: $*"; }
@@ -67,12 +69,44 @@ api() {
   [[ "$API_STATUS" != 000 ]]
 }
 
+# A rollback that fails halfway (say, the disk is still in use for a moment)
+# leaves the VM locked with 'rollback', and every later qm command is refused.
+# Clear that lock, but only when no rollback is running. Other locks (backup,
+# snapshot, ...) belong to someone else and are waited for.
+clear_stale_lock() {
+  local lock rc=0
+  lock=$(qm config "$VMID" --current | sed -n 's/^lock: //p') || return 1
+  [[ "$lock" == rollback ]] || return 0
+  # The [k] keeps pgrep from finding the shell that runs it. Only status 1
+  # means "none running"; anything else is an error, so hands off.
+  $PVE pgrep -f "qmrollbac[k]:$VMID:" >/dev/null || rc=$?
+  [[ "$rc" == 1 ]] || { log "a rollback is still running"; return 1; }
+  log "clearing the lock a failed rollback left behind"
+  qm unlock "$VMID"
+}
+
+# One attempt. Every step must succeed: starting the VM after a failed
+# rollback would run the next job on what the last one left behind.
+rollback_vm() {
+  local status
+  clear_stale_lock || return 1
+  status=$(qm status "$VMID") || return 1
+  if [[ "$status" == *running* ]]; then
+    qm stop "$VMID" --timeout 60 >/dev/null || return 1
+  fi
+  qm rollback "$VMID" "$SNAPSHOT" >/dev/null || return 1
+  qm start "$VMID" >/dev/null || return 1
+}
+
 reset_vm() {
-  log "rolling back to '$SNAPSHOT'"
-  [[ "$(qm status "$VMID")" == *running* ]] && qm stop "$VMID" --timeout 60 >/dev/null
-  qm rollback "$VMID" "$SNAPSHOT" >/dev/null
-  qm start "$VMID" >/dev/null
   local i
+  log "rolling back to '$SNAPSHOT'"
+  for ((i = 1; ; i++)); do
+    rollback_vm && break
+    [[ "$i" -lt "$ROLLBACK_TRIES" ]] || { log "rollback failed $i times"; return 1; }
+    log "rollback attempt $i failed; retrying in ${ROLLBACK_WAIT}s"
+    sleep "$ROLLBACK_WAIT"
+  done
   for i in $(seq 1 60); do
     $GUEST_SSH true 2>/dev/null && { log "booted"; return 0; }
     sleep 5
