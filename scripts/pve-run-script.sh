@@ -204,14 +204,45 @@ classify_cpu_failure() {
   step="needs a newer CPU than the test host has (no ${feature}): ${line}"
 }
 
-# Disk used against var_disk, RAM in use at rest (anonymous memory, without
-# the page cache that fills any limit) against the limit, and how often the
-# kernel killed something for lack of memory, over the container's whole life,
-# the build included. A dir-backed Incus root has no size of its own: df shows
+# The most RAM the container needed while the script built it, in bytes, read
+# from its cgroup on this host once a second: anonymous memory plus tmpfs (/tmp
+# on Debian 13). Not memory.peak: that counts the page cache, which fills any
+# limit. A spike shorter than a second can be missed. Every new maximum is
+# appended, so the last line is the peak however the sampler ends.
+PEAK_FILE="$RAW_LOG.peak"
+peak_pid=""
+start_peak_sampler() {
+  local cgroup="/sys/fs/cgroup/lxc/$ctid"
+  [[ "$PLATFORM" == "incus" ]] && cgroup="/sys/fs/cgroup/lxc.payload.$ctid"
+  : >"$PEAK_FILE"
+  (
+    peak=0
+    while :; do
+      now=$(awk '$1 == "anon" || $1 == "shmem" {s += $2} END {printf "%.0f", s}' "$cgroup/memory.stat" 2>/dev/null)
+      if [[ "$now" =~ ^[0-9]+$ ]] && ((now > peak)); then
+        peak=$now
+        echo "$peak" >>"$PEAK_FILE"
+      fi
+      sleep 1
+    done
+  ) &
+  peak_pid=$!
+}
+stop_peak_sampler() {
+  [[ -n "$peak_pid" ]] || return 0
+  kill -TERM "$peak_pid" &>/dev/null
+  wait "$peak_pid" &>/dev/null
+  peak_pid=""
+}
+
+# Disk used against var_disk, peak RAM during the install (see above) against
+# the limit, and how often the kernel killed something for lack of memory, over
+# the container's whole life, the build included. A dir-backed Incus root has no size of its own: df shows
 # the host's disk. Then what the container holds is counted with du, and the
-# script's var_disk is the size to compare with.
+# script's var_disk is the size to compare with. RAM in use at rest (anonymous
+# memory) is only shown if there is no peak, but still warns when it is high.
 measure_resources() {
-  local out disk_size disk_used anon limit oom want_disk want_ram line=()
+  local out disk_size disk_used anon peak limit oom want_disk want_ram line=()
   out=$(guest_exec sh -c 'df -Pm / | awk "NR==2 {print \$2, \$3}"
     awk "/^anon / {print int(\$2 / 1048576)}" /sys/fs/cgroup/memory.stat 2>/dev/null || echo -
     cat /sys/fs/cgroup/memory.max 2>/dev/null || echo -
@@ -231,8 +262,13 @@ measure_resources() {
     notes+=("disk ${disk_used} of ${disk_size} MB used after the install: var_disk may be too small")
   fi
   [[ "$limit" =~ ^[0-9]+$ ]] && limit=$((limit / 1048576)) || limit="${want_ram:-}"
-  if [[ "$anon" =~ ^[0-9]+$ ]]; then
+  peak=$(tail -n 1 "$PEAK_FILE" 2>/dev/null)
+  if [[ "$peak" =~ ^[0-9]+$ ]]; then
+    line+=("peak RAM during install $((peak / 1048576))${limit:+ of ${limit}} MB")
+  elif [[ "$anon" =~ ^[0-9]+$ ]]; then
     line+=("RAM at rest ${anon}${limit:+ of ${limit}} MB")
+  fi
+  if [[ "$anon" =~ ^[0-9]+$ ]]; then
     if [[ "$limit" =~ ^[0-9]+$ ]] && ((anon * 100 >= limit * 80)); then
       notes+=("${anon} of ${limit} MB RAM in use at rest: var_ram may be too small")
     fi
@@ -332,6 +368,7 @@ build_pid=""
 update_pid=""
 cleanup() {
   stop_streams
+  stop_peak_sampler
   local pid
   for pid in "$build_pid" "$update_pid"; do
     [[ -n "$pid" ]] || continue
@@ -352,7 +389,7 @@ cleanup() {
       rm -f -- "$f" /tmp/create-lxc-"${sid}".log /tmp/*-"${ctid}"-"${sid}".log
     done
   fi
-  rm -f "$RAW_LOG.start"
+  rm -f "$RAW_LOG.start" "$PEAK_FILE"
   rm -rf -- "$tree" "$tree-base"
 }
 trap cleanup EXIT
@@ -611,9 +648,11 @@ env -i "${build_env[@]}" timeout --kill-after=1m "$BUILD_TIMEOUT" \
   bash -c 'bash -c "$(curl -fsSL "$1")"' _ "$src_base/$SCRIPT" </dev/null >"$RAW_LOG" 2>&1 &
 build_pid=$!
 start_streams
+start_peak_sampler
 wait "$build_pid"
 exit_code=$?
 build_pid=""
+stop_peak_sampler
 stop_streams
 
 if ((exit_code == 124 || exit_code == 137)); then
