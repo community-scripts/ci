@@ -204,24 +204,27 @@ classify_cpu_failure() {
   step="needs a newer CPU than the test host has (no ${feature}): ${line}"
 }
 
-# The most RAM the container needed while the script built it, in bytes, read
-# from its cgroup on this host once a second: anonymous memory plus tmpfs (/tmp
-# on Debian 13). Not memory.peak: that counts the page cache, which fills any
+# The most RAM the container needed during the install and during the updates
+# (the higher of the two runs), in bytes, one file per phase, read from its
+# cgroup on this host once a second: anonymous memory plus tmpfs (/tmp on
+# Debian 13). Not memory.peak: that counts the page cache, which fills any
 # limit. A spike shorter than a second can be missed. Every new maximum is
-# appended, so the last line is the peak however the sampler ends.
+# appended, so the last line is the peak however the sampler ends; a second
+# run in the same phase carries on from there.
 PEAK_FILE="$RAW_LOG.peak"
 peak_pid=""
-start_peak_sampler() {
-  local cgroup="/sys/fs/cgroup/lxc/$ctid"
+peak_of() { tail -n 1 "$PEAK_FILE.$1" 2>/dev/null | grep -xE '[0-9]+'; }
+start_peak_sampler() { # $1: install or update
+  local file="$PEAK_FILE.$1" cgroup="/sys/fs/cgroup/lxc/$ctid"
   [[ "$PLATFORM" == "incus" ]] && cgroup="/sys/fs/cgroup/lxc.payload.$ctid"
-  : >"$PEAK_FILE"
   (
-    peak=0
+    peak=$(peak_of "$1")
+    peak=${peak:-0}
     while :; do
       now=$(awk '$1 == "anon" || $1 == "shmem" {s += $2} END {printf "%.0f", s}' "$cgroup/memory.stat" 2>/dev/null)
       if [[ "$now" =~ ^[0-9]+$ ]] && ((now > peak)); then
         peak=$now
-        echo "$peak" >>"$PEAK_FILE"
+        echo "$peak" >>"$file"
       fi
       sleep 1
     done
@@ -235,14 +238,14 @@ stop_peak_sampler() {
   peak_pid=""
 }
 
-# Disk used against var_disk, peak RAM during the install (see above) against
-# the limit, and how often the kernel killed something for lack of memory, over
-# the container's whole life, the build included. A dir-backed Incus root has no size of its own: df shows
-# the host's disk. Then what the container holds is counted with du, and the
+# Disk used against var_disk, peak RAM of install and update (see above)
+# against the limit, and how often the kernel killed something for lack of
+# memory, over the container's whole life, the build included. A dir-backed
+# Incus root has no size of its own: df shows the host's disk. Then what the container holds is counted with du, and the
 # script's var_disk is the size to compare with. RAM in use at rest (anonymous
 # memory) is only shown if there is no peak, but still warns when it is high.
 measure_resources() {
-  local out disk_size disk_used anon peak limit oom want_disk want_ram line=()
+  local out disk_size disk_used anon phase_name peak peaks="" limit oom want_disk want_ram line=()
   out=$(guest_exec sh -c 'df -Pm / | awk "NR==2 {print \$2, \$3}"
     awk "/^anon / {print int(\$2 / 1048576)}" /sys/fs/cgroup/memory.stat 2>/dev/null || echo -
     cat /sys/fs/cgroup/memory.max 2>/dev/null || echo -
@@ -262,9 +265,11 @@ measure_resources() {
     notes+=("disk ${disk_used} of ${disk_size} MB used after the install: var_disk may be too small")
   fi
   [[ "$limit" =~ ^[0-9]+$ ]] && limit=$((limit / 1048576)) || limit="${want_ram:-}"
-  peak=$(tail -n 1 "$PEAK_FILE" 2>/dev/null)
-  if [[ "$peak" =~ ^[0-9]+$ ]]; then
-    line+=("peak RAM during install $((peak / 1048576))${limit:+ of ${limit}} MB")
+  for phase_name in install update; do
+    peak=$(peak_of "$phase_name") && peaks+="${peaks:+, }${phase_name} $((peak / 1048576))"
+  done
+  if [[ -n "$peaks" ]]; then
+    line+=("peak RAM ${peaks}${limit:+ of ${limit}} MB")
   elif [[ "$anon" =~ ^[0-9]+$ ]]; then
     line+=("RAM at rest ${anon}${limit:+ of ${limit}} MB")
   fi
@@ -389,7 +394,7 @@ cleanup() {
       rm -f -- "$f" /tmp/create-lxc-"${sid}".log /tmp/*-"${ctid}"-"${sid}".log
     done
   fi
-  rm -f "$RAW_LOG.start" "$PEAK_FILE"
+  rm -f "$RAW_LOG.start" "$PEAK_FILE".*
   rm -rf -- "$tree" "$tree-base"
 }
 trap cleanup EXIT
@@ -648,7 +653,7 @@ env -i "${build_env[@]}" timeout --kill-after=1m "$BUILD_TIMEOUT" \
   bash -c 'bash -c "$(curl -fsSL "$1")"' _ "$src_base/$SCRIPT" </dev/null >"$RAW_LOG" 2>&1 &
 build_pid=$!
 start_streams
-start_peak_sampler
+start_peak_sampler install
 wait "$build_pid"
 exit_code=$?
 build_pid=""
@@ -833,9 +838,11 @@ run_update() {
     TERM=dumb DIAGNOSTICS=no var_ignore_breaking_changes=yes var_ignore_disable=yes var_external_installer=yes ${GH_API_TOKEN:+GITHUB_TOKEN="$GH_API_TOKEN"} "${test_env[@]}" update </dev/null \
     > >(tee "$raw" | live_filter) 2>&1 &
   update_pid=$!
+  start_peak_sampler update
   wait "$update_pid"
   update_rc=$?
   update_pid=""
+  stop_peak_sampler
   sleep 1
   echo "::${token}::"
 }
